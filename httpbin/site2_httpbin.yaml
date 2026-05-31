@@ -1,0 +1,80 @@
+# ==========================================
+# Gateway → TLS termination (ONE cert)
+# ==========================================
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: cross-network-egress
+  namespace: istio-system
+spec:
+  selector:
+    istio: eastwestgateway
+  servers:
+  - port:
+      number: 15443
+      name: https-egress
+      protocol: HTTPS
+    tls:
+      mode: SIMPLE
+      credentialName: mesh-egress-cert   # ✅ one cert only
+    hosts:
+    - "*"   # ✅ IMPORTANT: accept ALL domains
+
+
+---
+# ==========================================
+# VirtualService → forward to real internet
+# ==========================================
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: external-forward
+  namespace: sample
+spec:
+  hosts:
+  - "*"   # ✅ ANY domain
+  gateways:
+  - istio-system/cross-network-egress
+  http:
+  - route:
+    - destination:
+        host: outbound|443||   # ✅ dynamic outbound cluster
+        port:
+          number: 443
+
+
+---
+# ==========================================
+# ServiceEntry → DNS resolution
+# ==========================================
+apiVersion: networking.istio.io/v1beta1
+kind: ServiceEntry
+metadata:
+  name: external-dns
+  namespace: sample
+spec:
+  hosts:
+  - "*"   # ✅ ANY domain
+  location: MESH_EXTERNAL
+  resolution: DNS
+  ports:
+  - number: 443
+    name: https
+    protocol: HTTPS
+
+
+---
+# ==========================================
+# DestinationRule → TLS re-origination
+# ==========================================
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: external-tls
+  namespace: sample
+spec:
+  host: "*"   # ✅ ALL domains
+  trafficPolicy:
+    tls:
+      mode: SIMPLE   # ✅ Envoy initiates HTTPS to internet
+``

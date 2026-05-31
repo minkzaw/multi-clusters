@@ -1,0 +1,25 @@
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"networking.istio.io/v1beta1","kind":"Gateway","metadata":{"annotations":{},"creationTimestamp":"2026-05-31T03:51:14Z","generation":1,"name":"cross-network-gateway","namespace":"istio-system","resourceVersion":"2323","uid":"54af46ed-4bf5-4bce-a3a1-049a76bb9bbb"},"spec":{"selector":{"istio":"eastwestgateway"},"servers":[{"hosts":["*.local","httpbin.org"],"port":{"name":"tls","number":15443,"protocol":"TLS"},"tls":{"mode":"AUTO_PASSTHROUGH"}}]}}
+  creationTimestamp: "2026-05-31T03:51:14Z"
+  generation: 2
+  name: cross-network-gateway
+  namespace: istio-system
+  resourceVersion: "11434"
+  uid: 54af46ed-4bf5-4bce-a3a1-049a76bb9bbb
+spec:
+  selector:
+    istio: eastwestgateway
+  servers:
+  - hosts:
+    - '*.local'
+    - 'httpbin.org'
+    port:
+      name: tls
+      number: 15443
+      protocol: TLS
+    tls:
+      mode: PASSTHROUGH

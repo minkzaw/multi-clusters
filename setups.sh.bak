@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+set -e
+
+# ==========================================
+# Defaults
+# ==========================================
+POD_SUBNET="10.10.0.0/16"
+SERVICE_SUBNET="10.20.0.0/16"
+K8S_VERSION="v1.33.0"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ISTIO_DIR="$HOME/.local/istio-1.20.1"
+CERTS_DIR="$SCRIPT_DIR/certs"
+
+KUBECONFIG_DIR="$HOME/.kube"
+FINAL_KUBECONFIG="$KUBECONFIG_DIR/kind.yaml"
+SYSCTL_FILE="/etc/sysctl.d/99-inotify.conf"
+
+KUBECTL="$HOME/.local/bin/kubectl-1-33-0"
+
+# ==========================================
+# Parse arguments
+# ==========================================
+for arg in "$@"; do
+  key="${arg%%=*}"
+  value="${arg#*=}"
+
+  case "$key" in
+    site1Name) SITE1_NAME="$value" ;;
+    site2Name) SITE2_NAME="$value" ;;
+    *) echo "Unknown argument: $key" ;;
+  esac
+done
+
+# ==========================================
+# Validation
+# ==========================================
+if [[ -z "$SITE1_NAME" ]]; then
+  echo "Usage: ./setup.sh site1Name=<name> [site2Name=<name>]"
+  exit 1
+fi
+
+if [[ ! -x "$KUBECTL" ]]; then
+  echo "kubectl not found at $KUBECTL"
+  exit 1
+fi
+
+mkdir -p "$KUBECONFIG_DIR"
+rm -f "$FINAL_KUBECONFIG"
+
+# ==========================================
+# Setup sysctl
+# ==========================================
+setup_inotify() {
+  if [[ ! -f "$SYSCTL_FILE" ]]; then
+    sudo tee "$SYSCTL_FILE" > /dev/null <<EOF
+fs.inotify.max_user_instances = 20000000
+fs.inotify.max_user_watches = 20000000
+EOF
+  fi
+
+  sudo sysctl --system > /dev/null 2>&1
+}
+
+# ==========================================
+# Create cluster + merge kubeconfig
+# ==========================================
+create_and_merge_cluster() {
+  local NAME=$1
+  local DNS_DOMAIN="${NAME}.lan"
+
+  if sudo kind get clusters | grep -q "^${NAME}$"; then
+    sudo kind delete cluster --name "$NAME"
+  fi
+
+  sudo kind create cluster --name "$NAME" --config - <<EOF
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ${NAME}
+
+networking:
+  podSubnet: "${POD_SUBNET}"
+  serviceSubnet: "${SERVICE_SUBNET}"
+
+nodes:
+  - role: control-plane
+    image: kindest/node:${K8S_VERSION}
+  - role: worker
+    image: kindest/node:${K8S_VERSION}
+  - role: worker
+    image: kindest/node:${K8S_VERSION}
+
+kubeadmConfigPatches:
+  - |
+    apiVersion: kubeadm.k8s.io/v1beta3
+    kind: ClusterConfiguration
+    networking:
+      dnsDomain: "${DNS_DOMAIN}"
+    apiServer:
+      certSANs:
+        - "127.0.0.1"
+        - "localhost"
+        - "${DNS_DOMAIN}"
+EOF
+
+  TMP_KUBECONFIG=$(mktemp)
+
+  sudo kind get kubeconfig --name "$NAME" > "$TMP_KUBECONFIG"
+  sudo chown "$USER:$USER" "$TMP_KUBECONFIG"
+
+  if [[ -f "$FINAL_KUBECONFIG" ]]; then
+    export KUBECONFIG="$FINAL_KUBECONFIG:$TMP_KUBECONFIG"
+  else
+    export KUBECONFIG="$TMP_KUBECONFIG"
+  fi
+
+  "$KUBECTL" config view --flatten > "${FINAL_KUBECONFIG}.tmp"
+  mv "${FINAL_KUBECONFIG}.tmp" "$FINAL_KUBECONFIG"
+  chown "$USER:$USER" "$FINAL_KUBECONFIG"
+
+  "$KUBECTL" --kubeconfig="$FINAL_KUBECONFIG" \
+    config rename-context "kind-${NAME}" "${NAME}"
+
+  rm -f "$TMP_KUBECONFIG"
+}
+
+# ==========================================
+# Install MetalLB
+# ==========================================
+install_metallb() {
+  local NAME=$1
+
+  echo "Installing MetalLB on $NAME..."
+
+  "$KUBECTL" --kubeconfig="$FINAL_KUBECONFIG" \
+    --context="$NAME" \
+    apply -f https://raw.githubusercontent.com/metallb/metallb/v0.16.1/config/manifests/metallb-native.yaml
+
+  # Wait for pods to be ready
+  "$KUBECTL" --kubeconfig="$FINAL_KUBECONFIG" \
+    --context="$NAME" \
+    wait --namespace metallb-system \
+    --for=condition=ready pod \
+    --selector=app=metallb \
+    --timeout=120s
+}
+
+# ==========================================
+# Configure MetalLB IP pool
+# ==========================================
+configure_metallb_pool() {
+  local NAME=$1
+  local RANGE=$2
+
+  echo "Configuring MetalLB IP pool for $NAME: $RANGE"
+
+  "$KUBECTL" --kubeconfig="$FINAL_KUBECONFIG" \
+    --context="$NAME" apply -f - <<EOF
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: ${NAME}-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - ${RANGE}
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: ${NAME}-adv
+  namespace: metallb-system
+EOF
+}
+
+# ==========================================
+# Generate Certificates
+# ==========================================
+generate_certs() {
+  mkdir -p "$CERTS_DIR"
+  pushd "$CERTS_DIR" >/dev/null
+
+  MAKEFILE="$ISTIO_DIR/tools/certs/Makefile.selfsigned.mk"
+
+  if [[ ! -f "$MAKEFILE" ]]; then
+    echo "ERROR: Makefile.selfsigned.mk not found in $ISTIO_DIR"
+    echo "Please download Istio first."
+    exit 1
+  fi
+
+  echo "====================================="
+  echo "Generating Istio certificates..."
+  echo "====================================="
+
+  # =========================
+  # Root CA
+  # =========================
+  if [[ ! -d root_certs ]]; then
+    echo "Generating root CA..."
+    make -f "$MAKEFILE" root-ca
+
+    mkdir -p root_certs
+
+    mv root-cert.pem root_certs/ 2>/dev/null || true
+    mv root-key.pem root_certs/ 2>/dev/null || true
+    mv root-ca.conf root_certs/ 2>/dev/null || true
+    mv root-cert.csr root_certs/ 2>/dev/null || true
+  else
+    echo "Root CA already exists → skipping"
+  fi
+
+  # =========================
+  # Cluster certs
+  # =========================
+  for CL in "$SITE1_NAME" "$SITE2_NAME"; do
+    [[ -z "$CL" ]] && continue
+
+    if [[ -d "${CL}-certs" ]]; then
+      echo "$CL certs already exist → skipping"
+      continue
+    fi
+
+    echo "Generating certs for $CL..."
+
+    rm -rf "$CL"
+
+    make -f "$MAKEFILE" "${CL}-cacerts"
+
+    if [[ ! -d "$CL" ]]; then
+      echo "ERROR: failed to create $CL certs"
+      exit 1
+    fi
+
+    mv "$CL" "${CL}-certs"
+  done
+
+  popd >/dev/null
+
+  echo "====================================="
+  echo "Certificates ready at: $CERTS_DIR"
+  echo "====================================="
+}
+
+# ==========================================
+# MAIN EXECUTION
+# ==========================================
+
+setup_inotify
+
+echo "===== Creating Clusters ====="
+
+create_and_merge_cluster "$SITE1_NAME"
+
+if [[ -n "$SITE2_NAME" ]]; then
+  create_and_merge_cluster "$SITE2_NAME"
+fi
+
+echo "===== Clusters Created ====="
+
+# ==========================================
+# Install MetalLB
+# ==========================================
+
+echo "===== Installing MetalLB ====="
+
+install_metallb "$SITE1_NAME"
+
+echo "Configuring MetalLB pool for $SITE1_NAME..."
+configure_metallb_pool "$SITE1_NAME" "10.4.1.231-10.4.1.235"
+
+if [[ -n "$SITE2_NAME" ]]; then
+  install_metallb "$SITE2_NAME"
+
+  echo "Configuring MetalLB pool for $SITE2_NAME..."
+  configure_metallb_pool "$SITE2_NAME" "10.4.1.236-10.4.1.240"
+fi
+
+echo "===== MetalLB Installed ====="
+
+# ==========================================
+# Wait sanity (important)
+# ==========================================
+
+echo "Waiting for cluster readiness..."
+sleep 5
+
+echo "===== All clusters and MetalLB configured successfully ====="
+
+echo "===== MetalLB Installed ====="
+
+# ==========================================
+# Wait sanity
+# ==========================================
+
+echo "Waiting for cluster readiness..."
+sleep 5
+
+# ==========================================
+# ✅ ADD THIS BLOCK
+# ==========================================
+
+echo "===== Generating Certificates ====="
+generate_certs
+
+# ==========================================
+# Final output
+# ==========================================
+
+echo "===== All clusters + MetalLB + certificates configured ====="
+echo "Certs location: $CERTS_DIR"
